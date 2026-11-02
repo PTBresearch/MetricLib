@@ -237,3 +237,17 @@ class PearsonCorrelation(StreamMetric):
             description="Pearson correlation between features and target",
             value=value,
         )
+
+
+class EffectiveSampleSize(TabularMetric):
+    def compute(self, data, reference=None, metric_config=None):
+        cols = metric_config.get("columns")
+
+        n = len(cols)
+        rho = data[cols].corr().to_numpy()
+
+        return MetricResult(
+            cluster="Informativeness",
+            description="Effective sample size of the selected columns",
+            value=n**2 / rho.sum(),
+        )
