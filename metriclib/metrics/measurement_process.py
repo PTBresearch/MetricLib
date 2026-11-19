@@ -34,6 +34,62 @@ class LimitofQuantification(StreamMetric):
             value=np.array(data).mean(),
         )
 
+
+class FleissKappa(StreamMetric):
+    def aggregate(self, data_point, reference = None, metric_config = None):
+        if not isinstance(data_point[1], list):
+            raise ValueError(
+                f"Expect ratings from multiple raters in list, got {type(data_point[1]).__name__}"
+            )
+
+        return np.asarray(data_point[1], dtype=float)
+
+    def compute(self, data, metadata = None, reference = None, metric_config = None):
+
+        data = np.asarray(data, dtype=float)
+        N = data.shape[0]
+        n = data.sum(axis=1)[0]
+
+        p_j = data.sum(axis=0) / (N*n)
+        P_i = ((data**2).sum(axis=1) - np.ones(len(data)) * len(data)) / (n * (n - 1))
+        P = P_i.mean()
+        P_e = (p_j ** 2).sum()
+
+        kappa = 1.0 if np.isclose(P_e, 1) else (P - P_e) / (1 - P_e)
+
+        return MetricResult(
+            cluster="MeasurementProcess",
+            threshold=None,
+            description="Fleiss' kappa (inter-rater agreement)",
+            value=kappa,
+        )
+
+
+class LimitofDetection(StreamMetric):
+    def aggregate(self, datapoint, reference=None, metric_config=None):
+        if metric_config["cp"] is None:
+            cp = 3
+        else:
+            cp = metric_config["cp"]
+
+        if metric_config["LoB"] is None:
+            raise ValueError("metric_config must include 'LoB' key")
+        else:
+            LoB = metric_config["LoB"]
+
+        LoD = LoB + cp * datapoint[0].mean()
+
+        return LoD
+
+    def compute(self, data, reference, metric_config, metadata=None):
+        return MetricResult(
+            cluster=None,
+            threshold=0,
+            description="Proportion of values below limit of quantification",
+            value=np.array(data).mean(),
+        )
+
+
 class SampleEntropy(StreamMetric):
     def aggregate(self, datapoint, reference=None, metric_config=None):
         metric_config = metric_config or {}
@@ -199,7 +255,7 @@ class MeanGradientMagnitudeScale(StreamMetric):
             value=data,
         )
         return res
-    
+
 
 class _TaskTransferFunction_tools():
     """
@@ -567,7 +623,7 @@ class ApproxTaskTransferFunction10(_TaskTransferFunction_tools, StreamMetric):
             value=data,
         )
         return res
-    
+
 class _NoisePowerSpectrum_avg3D_tools():
     
     def _get_nps_2d(self, arr, patch_size, stride, keep_fraction, apply_window):
@@ -762,7 +818,7 @@ class TotalPower_NoisePowerSpectrum_avg3D(StreamMetric, _NoisePowerSpectrum_avg3
             value=data,
         )
         return res
-    
+
 class Entropy_NoisePowerSpectrum_avg3D(StreamMetric, _NoisePowerSpectrum_avg3D_tools):
     """
     Computes the entropy of Noise Power Spectrum of a CT Scan image (NIFTI format).
@@ -1120,7 +1176,7 @@ class HausdorffDistance(_HausdorffDistance_tools,StreamMetric):
             value=data,
         )
         return res
-    
+
 class HausdorffDistance95(_HausdorffDistance_tools, StreamMetric):
     """
     Computes Hausdorff Distance 95 (in mm) between two segmentations.
@@ -1285,7 +1341,7 @@ class IntersectionOverUnionMedian(IntersectionOverUnion, StreamMetric):
             cluster="Measurement Process",
             description="Intersection over Union median",
         )
-        
+
 class HausdorffDistanceMean(HausdorffDistance, StreamMetric):
     """A custom metric that calculates the mean of a numeric field."""
 
