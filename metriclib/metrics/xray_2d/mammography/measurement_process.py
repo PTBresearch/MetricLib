@@ -4,8 +4,8 @@ Image metrics expect the dataset to return ``(x, y, metadata)``, where ``x`` is 
 single-channel 2D mammogram of *stored* pixel values (before any display LUT) and
 ``metadata`` is the per-image dict, with ``None`` for missing values. Used metadata
 keys: ``PhotometricInterpretation`` and ``PixelPaddingValue``, which are standard DICOM
-attributes (tags (0028,0004) and (0028,0120)), and an optional ``breast_mask``. See
-``README.md`` in this folder for usage, thresholds and the design of the breast mask.
+attributes (tags (0028,0004) and (0028,0120)), and an optional ``breast_mask``. Images
+without a breast mask get NaN and are reported as not measured.
 """
 
 import math
@@ -133,7 +133,18 @@ def _tissue_threshold(
     background: Optional[float],
     border: np.ndarray,
 ) -> float:
-    """Brightness above which a pixel is tissue (rules explained in ``README.md``).
+    """Brightness above which a pixel is tissue, read from the image's own histogram.
+
+    - Noisy background: where the background peak below the Otsu split has decayed to
+      ``decay`` of its height; this follows the skin line, so dark fatty tissue stays.
+    - Background stored as one value (or padding): tissue starts right above it.
+      Decaying from such a spike would end deep inside dark fatty tissue (8-bit data).
+    - Dim band next to a constant background (scanner field edge): the band's own peak
+      decay point, if it lies in the lower 30 % between background and Otsu split.
+    - Noisy background partly overwritten by a constant (blacked-out label): the
+      remaining peak is background if it covers more than half of the frame border,
+      because the breast touches the border only at the chest wall.
+    - Finally, sparse noise just above the threshold is skipped.
 
     Args:
         frame: all pixels, padding set to the darkest valid value.
@@ -196,9 +207,11 @@ def _breast_mask(
     Tissue is bright (dark for MONOCHROME1).
 
     Returns an all-False mask if the image has no contrast or the mask covers a share
-    of the frame outside ``area_range``. Intended for "For Presentation" images with a
-    background darker than the tissue; not for raw "For Processing" images. Film scans
-    with bright border strips are a known limitation (see ``README.md``).
+    of the frame outside ``area_range`` (below: nothing breast-like; above: no
+    background, e.g. a film scan without a dark border). Intended for "For Presentation"
+    images with a background darker than the tissue; not for raw "For Processing"
+    images. Known limits: on film scans, border strips brighter than the film background
+    join the breast; tissue clipped to just above the background may be left out.
     """
     metadata = metadata or {}
     valid = _valid_pixels(image, metadata)
@@ -280,7 +293,8 @@ class NoTissueClipping(StreamMetric):
 
     Per image: the fraction of breast pixels equal to the image's lowest or highest
     valid stored value. An image is clipped if this fraction exceeds ``tolerance``.
-    Burned-in labels lie outside the breast mask and are not counted.
+    Burned-in labels lie outside the breast mask and are not counted. Tissue clipped
+    to the background value cannot be told from the background and is not detected.
 
     metric_config: ``{"tolerance": 0.001, "threshold": 1.0}``.
     """
@@ -320,7 +334,8 @@ class EffectiveBitDepth(StreamMetric):
 
     Per image: ``log2(max - min + 1)`` over the valid pixels. An image passes if
     ``ceil(log2(max - min + 1)) >= min_bits``. The description adds the mean bit depth
-    and, if the metadata has a ``BitsStored`` column, its median.
+    and, if the metadata has a ``BitsStored`` column, its median. Not detected: a range
+    stretched to the full container after a reduction (wide range, few distinct values).
 
     metric_config: ``{"min_bits": 10, "threshold": 1.0}``.
     """
@@ -410,6 +425,8 @@ class FourViewCompleteness(TabularMetric):
 
     Laterality and view are compared after ``strip().upper()``; other views are
     ignored. Rows without an exam id are ignored and counted in the description.
+    Datasets with one breast per examination by design score low; for tasks that need
+    only one breast, set a lower threshold.
 
     metric_config (defaults are DICOM keywords): ``{"exam_column":
     "StudyInstanceUID", "laterality_column": "ImageLaterality", "view_column":
