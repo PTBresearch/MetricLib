@@ -1,4 +1,4 @@
-"""Tests for the metrics in metriclib.metrics.mammography on synthetic data.
+"""Tests for the metrics in metriclib.metrics.xray_2d.mammography on synthetic data.
 
 The synthetic mammogram is a textured half-ellipse ("breast") attached to the left image
 edge, on a dark noisy background, with a bright rectangle ("label") in the top
@@ -8,17 +8,16 @@ right corner that does not touch the breast.
 import numpy as np
 import pandas as pd
 import pytest
-import torch
 from scipy import ndimage as ndi
 
 from metriclib.data import Dataset
 from metriclib.metric import StreamMetric, TabularMetric
-from metriclib.metrics.mammography.measurement_process import (
+from metriclib.metrics.xray_2d.mammography.measurement_process import (
     BreastEntropy,
     EffectiveBitDepth,
     FourViewCompleteness,
     NoTissueClipping,
-    breast_mask,
+    _breast_mask,
 )
 from metriclib.report import Report
 
@@ -45,12 +44,12 @@ def iou(a, b):
     return np.count_nonzero(a & b) / np.count_nonzero(a | b)
 
 
-# --- breast_mask ------------------------------------------------------------
+# --- _breast_mask ------------------------------------------------------------
 
 
 def test_mask_matches_breast_and_drops_label():
     image, truth = synthetic_mammogram()
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert iou(mask, truth) > 0.99
     assert not mask[10:30, 250:290].any()
 
@@ -59,8 +58,8 @@ def test_mask_monochrome1_equals_monochrome2():
     image, _ = synthetic_mammogram()
     inverted = (MAX_12_BIT - image).astype(np.uint16)
     np.testing.assert_array_equal(
-        breast_mask(inverted, {"PhotometricInterpretation": "MONOCHROME1"}),
-        breast_mask(image),
+        _breast_mask(inverted, {"PhotometricInterpretation": "MONOCHROME1"}),
+        _breast_mask(image),
     )
 
 
@@ -68,8 +67,8 @@ def test_mask_ignores_padding_brighter_than_tissue():
     image, truth = synthetic_mammogram()
     padded = image.copy()
     padded[~truth & (image < 100)] = 10000  # background replaced by a padding value
-    without_padding_info = breast_mask(padded)
-    with_padding_info = breast_mask(padded, {"PixelPaddingValue": 10000})
+    without_padding_info = _breast_mask(padded)
+    with_padding_info = _breast_mask(padded, {"PixelPaddingValue": 10000})
     # Without the padding value the bright padding is taken as the breast.
     assert iou(without_padding_info, truth) < 0.5
     assert iou(with_padding_info, truth) > 0.95
@@ -80,19 +79,19 @@ def test_mask_when_whole_background_is_padding():
     almost only breast, which must not be mistaken for "no background found"."""
     image, truth = synthetic_mammogram()
     image[~truth] = 0  # everything outside the breast, label included, is padding
-    mask = breast_mask(image, {"PixelPaddingValue": 0})
+    mask = _breast_mask(image, {"PixelPaddingValue": 0})
     assert iou(mask, truth) > 0.95
 
 
 def test_mask_empty_for_constant_image():
-    assert not breast_mask(np.full(SHAPE, 7, np.uint16)).any()
+    assert not _breast_mask(np.full(SHAPE, 7, np.uint16)).any()
 
 
 def test_mask_empty_when_no_background_is_found():
     """Tissue up to every image edge (film scan without dark border): mask undefined."""
     rng = np.random.default_rng(2)
     image = rng.integers(1000, 3000, SHAPE).astype(np.uint16)
-    assert not breast_mask(image).any()
+    assert not _breast_mask(image).any()
 
 
 def test_subsampled_mask_matches_full_resolution_mask():
@@ -100,8 +99,8 @@ def test_subsampled_mask_matches_full_resolution_mask():
     image, truth = synthetic_mammogram()
     # Dark hole aligned with the 8-pixel grid, so it consists of whole interior cells.
     image[192:208, 40:56] = image.min()
-    full = breast_mask(image)
-    subsampled = breast_mask(image, max_side=50)  # step = ceil(400 / 50) = 8
+    full = _breast_mask(image)
+    subsampled = _breast_mask(image, max_side=50)  # step = ceil(400 / 50) = 8
     # Up to one cell is lost along the border; on this small image that is ~1 % of the
     # area.
     assert iou(subsampled, full) > 0.98
@@ -119,7 +118,7 @@ def test_mask_excludes_dim_band_next_to_constant_background():
     band = ~truth & ndi.binary_dilation(truth, iterations=40)  # 40-pixel halo
     image[~truth] = 0
     image[band] = 100 + rng.integers(0, 20, np.count_nonzero(band))
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert not (mask & band).any()
     assert iou(mask, truth) > 0.95
 
@@ -135,7 +134,7 @@ def test_mask_excludes_noisy_background_when_a_block_of_it_is_constant():
     noise = rng.normal(17, 6, SHAPE)
     image = np.clip(np.where(truth, tissue, noise), 1, 255)
     image[:120, 200:] = 0  # 20 % of the frame, outside the breast
-    mask = breast_mask(image.astype(np.uint8))
+    mask = _breast_mask(image.astype(np.uint8))
     assert iou(mask, truth) > 0.95
 
 
@@ -152,7 +151,7 @@ def test_mask_not_lost_when_bright_strips_cover_the_border():
     strips[:20], strips[-20:], strips[:, -20:] = True, True, True
     image[~truth] = 0
     image[strips & ~truth] = rng.uniform(1000, 1600, np.count_nonzero(strips & ~truth))
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert np.count_nonzero(mask & truth) > 0.95 * np.count_nonzero(truth)
 
 
@@ -176,7 +175,7 @@ def test_mask_keeps_dark_fatty_tissue_of_8_bit_image():
     """Tissue starts right above the constant background; the dark tissue must neither
     be taken for a background band nor be cut out of the breast as holes."""
     image, truth = fatty_breast_8_bit()
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert iou(mask, truth) > 0.97
     assert not (ndi.binary_fill_holes(mask) & ~mask).any()  # no holes
 
@@ -191,7 +190,7 @@ def test_mask_finds_constant_background_that_is_not_the_darkest_value():
     rng = np.random.default_rng(6)
     ringing = ~truth & (rng.random(SHAPE) < 0.01)
     image[ringing] = rng.integers(0, 3, np.count_nonzero(ringing))
-    assert iou(breast_mask(image), truth) > 0.97
+    assert iou(_breast_mask(image), truth) > 0.97
 
 
 def test_mask_keeps_dark_fatty_tissue_when_background_is_padding():
@@ -200,7 +199,7 @@ def test_mask_keeps_dark_fatty_tissue_when_background_is_padding():
     the darkest value, and must not be taken for a constant background."""
     image, truth = fatty_breast_8_bit()
     padded = np.where(truth, image, 0).astype(np.uint16)
-    mask = breast_mask(padded, {"PixelPaddingValue": 0})
+    mask = _breast_mask(padded, {"PixelPaddingValue": 0})
     assert iou(mask, truth) > 0.97
 
 
@@ -211,7 +210,7 @@ def test_mask_padding_on_frame_border_counts_as_background():
     for a background peak (see the border rule in _tissue_threshold)."""
     image, truth = fatty_breast_8_bit(depth=0.8, power=4)
     padded = np.where(truth, image, 0).astype(np.uint16)
-    mask = breast_mask(padded, {"PixelPaddingValue": 0})
+    mask = _breast_mask(padded, {"PixelPaddingValue": 0})
     assert iou(mask, truth) > 0.97
 
 
@@ -219,17 +218,17 @@ def test_mask_from_metadata_replaces_built_in_mask():
     image, truth = synthetic_mammogram()
     own = np.zeros(SHAPE, bool)
     own[100:300, :50] = True
-    np.testing.assert_array_equal(breast_mask(image, {"breast_mask": own}), own)
+    np.testing.assert_array_equal(_breast_mask(image, {"breast_mask": own}), own)
     # The metrics use it too: inside this region no pixel is at the extremes.
     assert NoTissueClipping().aggregate((image, None, {"breast_mask": own})) == 0.0
     with pytest.raises(ValueError, match="breast_mask"):
-        breast_mask(image, {"breast_mask": own[:-1]})
+        _breast_mask(image, {"breast_mask": own[:-1]})
 
 
 def test_mask_empty_when_object_is_too_small_to_be_a_breast():
     image = np.zeros(SHAPE, np.uint16)
     image[50:60, 50:60] = 3000  # 100 pixels, 0.08 % of the frame
-    assert not breast_mask(image).any()
+    assert not _breast_mask(image).any()
 
 
 # --- NoTissueClipping ---------------------------------------------------------
@@ -246,7 +245,7 @@ def test_clipping_measures_saturated_tissue():
     saturated = truth & (image >= np.quantile(tissue, 0.95))
     image[saturated] = MAX_12_BIT
     fraction = NoTissueClipping().aggregate((image, None, {}))
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert fraction == pytest.approx(
         np.count_nonzero(saturated & mask) / np.count_nonzero(mask)
     )
@@ -258,7 +257,7 @@ def test_clipping_counts_dark_clipped_tissue_enclosed_by_breast():
     # A 20 x 20 block inside the breast at the lowest stored value: a hole of the
     # thresholded region, which the mask fills.
     image[190:210, 40:60] = image.min()
-    mask = breast_mask(image)
+    mask = _breast_mask(image)
     assert mask[190:210, 40:60].all()
     fraction = NoTissueClipping().aggregate((image, None, {}))
     assert fraction == pytest.approx(400 / np.count_nonzero(mask))
@@ -357,20 +356,7 @@ def test_entropy_ignores_background_share():
     )
 
 
-# --- Input handling -----------------------------------------------------------
-
-
-def test_torch_tensor_with_channel_axis_is_accepted():
-    image, _ = synthetic_mammogram()
-    as_tensor = torch.from_numpy(image.astype(np.int32)).unsqueeze(0)
-    assert EffectiveBitDepth().aggregate((as_tensor, None, {})) == pytest.approx(
-        EffectiveBitDepth().aggregate((image, None, {}))
-    )
-
-
-def test_rgb_image_is_rejected():
-    with pytest.raises(ValueError, match="single-channel 2D"):
-        NoTissueClipping().aggregate((np.zeros((8, 8, 3), np.uint8), None, {}))
+# --- Metadata handling --------------------------------------------------------
 
 
 @pytest.mark.parametrize("nan", [float("nan"), np.float32("nan"), pd.NA])
@@ -383,7 +369,7 @@ def test_nan_metadata_is_treated_as_absent(nan):
         "PhotometricInterpretation": nan,
         "breast_mask": nan,
     }
-    np.testing.assert_array_equal(breast_mask(image, metadata), breast_mask(image))
+    np.testing.assert_array_equal(_breast_mask(image, metadata), _breast_mask(image))
 
 
 # --- FourViewCompleteness -----------------------------------------------------

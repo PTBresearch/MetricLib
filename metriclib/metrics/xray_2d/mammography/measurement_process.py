@@ -1,10 +1,11 @@
 """Measurement Process metrics for 2D mammograms.
 
-Image metrics expect data points ``(x, y, metadata)`` where ``x`` is one 2D mammogram of
-*stored* pixel values (before any display LUT) and ``metadata`` is the per-image dict.
-Used metadata keys: ``PhotometricInterpretation``, ``PixelPaddingValue`` and an optional
-``breast_mask``. See ``README.md`` in this folder for usage, thresholds and the design
-of the breast mask.
+Image metrics expect the dataset to return ``(x, y, metadata)``, where ``x`` is one
+single-channel 2D mammogram of *stored* pixel values (before any display LUT) and
+``metadata`` is the per-image dict, with ``None`` for missing values. Used metadata
+keys: ``PhotometricInterpretation`` and ``PixelPaddingValue``, which are standard DICOM
+attributes (tags (0028,0004) and (0028,0120)), and an optional ``breast_mask``. See
+``README.md`` in this folder for usage, thresholds and the design of the breast mask.
 """
 
 import math
@@ -25,55 +26,6 @@ CLUSTER = "Measurement Process"
 # ---------------------------------------------------------------------------
 
 
-def _config(metric_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return ``metric_config`` as a dict; ``None`` means "use the defaults"."""
-    if metric_config is None:
-        return {}
-    if not isinstance(metric_config, dict):
-        raise TypeError(
-            f"metric_config must be a dict or None, got {type(metric_config).__name__}"
-        )
-    return metric_config
-
-
-def _threshold(
-    cfg: Dict[str, Any], default: Optional[float]
-) -> Tuple[Optional[float], str]:
-    """``(threshold, threshold_type)`` from ``metric_config``, falling back to
-    ``default``."""
-    threshold = cfg.get("threshold", default)
-    threshold_type = cfg.get("threshold_type", "min")
-    if threshold_type not in ("min", "max"):
-        raise ValueError(
-            f"threshold_type must be 'min' or 'max', got {threshold_type!r}"
-        )
-    return (None if threshold is None else float(threshold)), threshold_type
-
-
-def _image_and_metadata(data_point) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Split a data point into a 2D array (singleton axes dropped) and a metadata
-    dict."""
-    image = np.squeeze(np.asarray(data_point[0]))
-    if image.ndim != 2:
-        raise ValueError(
-            f"Expected a single-channel 2D image, got an array of shape {image.shape}"
-        )
-    metadata = (
-        data_point[2] if len(data_point) > 2 and isinstance(data_point[2], dict) else {}
-    )
-    return image, metadata
-
-
-def _meta_value(metadata: Dict[str, Any], key: str) -> Any:
-    """Scalar value of ``key``; ``None`` if absent, NaN or an empty string."""
-    value = metadata.get(key)
-    if isinstance(value, str):
-        return value.strip() or None
-    if value is None or (np.ndim(value) == 0 and pd.isna(value)):
-        return None
-    return value
-
-
 def _valid_pixels(image: np.ndarray, metadata: Dict[str, Any]) -> np.ndarray:
     """Pixels that belong to the image: finite and not equal to the padding value."""
     valid = (
@@ -81,8 +33,9 @@ def _valid_pixels(image: np.ndarray, metadata: Dict[str, Any]) -> np.ndarray:
         if np.issubdtype(image.dtype, np.floating)
         else np.ones(image.shape, dtype=bool)
     )
-    padding = _meta_value(metadata, "PixelPaddingValue")
-    if padding is not None:
+    padding = metadata.get("PixelPaddingValue")
+    # pd.isna also catches <NA>, which float() cannot convert.
+    if padding is not None and not pd.isna(padding):
         valid &= image != float(padding)
     return valid
 
@@ -123,9 +76,10 @@ def _otsu(values: np.ndarray, n_bins: int = 256) -> float:
     )
 
 
-def _histogram(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Histogram with ~100 values per bin (32-512 bins); integer values get bins a
-    whole number of values wide, so no bin is empty by construction."""
+def _integer_aligned_histogram(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """``np.histogram`` with ~100 values per bin (32-512 bins). For integer values the
+    bins are a whole number of values wide: with a fixed bin count, an 8-bit image gets
+    empty bins between its values, and the threshold search would stop in the tissue."""
     n_bins = int(np.clip(values.size // 100, 32, 512))
     if np.array_equal(values, np.round(values)):
         low, high = float(values.min()), float(values.max())
@@ -139,7 +93,7 @@ def _histogram(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 def _background_decay(values: np.ndarray, upper: float, decay: float) -> float:
     """Value at which the highest histogram peak at or below ``upper`` has fallen to
     ``decay`` of its height."""
-    counts, edges = _histogram(values)
+    counts, edges = _integer_aligned_histogram(values)
     centres = (edges[:-1] + edges[1:]) / 2
     below = np.flatnonzero(centres <= upper)
     if below.size == 0:
@@ -151,13 +105,13 @@ def _background_decay(values: np.ndarray, upper: float, decay: float) -> float:
     return float(edges[i])
 
 
-def _dense_start(
+def _skip_sparse_noise_above(
     values: np.ndarray, start: float, run: int = 5, floor_fraction: float = 0.001
 ) -> float:
-    """Lowest value >= ``start`` from which ``run`` consecutive histogram bins hold at
-    least ``floor_fraction`` of the highest bin (skips sparse noise above the
-    background)."""
-    counts, edges = _histogram(values)
+    """Move a threshold up past sparse noise above the background: the lowest value
+    >= ``start`` from which ``run`` consecutive histogram bins hold at least
+    ``floor_fraction`` of the highest bin."""
+    counts, edges = _integer_aligned_histogram(values)
     j = int(
         np.clip(np.searchsorted(edges, start, side="right") - 1, 0, counts.size - 1)
     )
@@ -190,7 +144,7 @@ def _tissue_threshold(
     """
     split = _otsu(frame)
     if background is None:
-        return _dense_start(frame, _background_decay(frame, split, decay))
+        return _skip_sparse_noise_above(frame, _background_decay(frame, split, decay))
     cut = background
     if content.size:
         content_cut = _background_decay(content, _otsu(content), decay)
@@ -202,7 +156,7 @@ def _tissue_threshold(
         )
         if dim_band or on_border:
             cut = content_cut
-    return _dense_start(content if content.size else frame, cut)
+    return _skip_sparse_noise_above(content if content.size else frame, cut)
 
 
 def _constant_background(values: np.ndarray) -> Optional[float]:
@@ -224,7 +178,7 @@ def _constant_background(values: np.ndarray) -> Optional[float]:
     return None
 
 
-def breast_mask(
+def _breast_mask(
     image: np.ndarray,
     metadata: Optional[Dict[str, Any]] = None,
     decay: float = 0.05,
@@ -259,7 +213,8 @@ def breast_mask(
         return given & valid
 
     empty = np.zeros(image.shape, dtype=bool)
-    inverted = _meta_value(metadata, "PhotometricInterpretation") == "MONOCHROME1"
+    photometric = str(metadata.get("PhotometricInterpretation", "")).strip()
+    inverted = photometric == "MONOCHROME1"
     step = max(1, math.ceil(max(image.shape) / max_side))
     small, small_valid = image[::step, ::step], valid[::step, ::step]
     if not small_valid.any():
@@ -327,12 +282,12 @@ class NoTissueClipping(StreamMetric):
     valid stored value. An image is clipped if this fraction exceeds ``tolerance``.
     Burned-in labels lie outside the breast mask and are not counted.
 
-    metric_config: ``{"tolerance": 0.001, "threshold": 1.0, "threshold_type": "min"}``.
+    metric_config: ``{"tolerance": 0.001, "threshold": 1.0}``.
     """
 
     def aggregate(self, data_point, reference=None, metric_config=None):
-        image, metadata = _image_and_metadata(data_point)
-        tissue = image[breast_mask(image, metadata)]
+        image, metadata = np.asarray(data_point[0]), data_point[2]
+        tissue = image[_breast_mask(image, metadata)]
         if tissue.size == 0:
             return float("nan")
         values = image[_valid_pixels(image, metadata)]
@@ -342,12 +297,11 @@ class NoTissueClipping(StreamMetric):
         )
 
     def compute(self, data, metadata=None, reference=None, metric_config=None):
-        cfg = _config(metric_config)
-        tolerance = float(cfg.get("tolerance", 0.001))
+        metric_config = metric_config or {}
+        tolerance = float(metric_config.get("tolerance", 0.001))
         fractions = _finite(data)
         clipped = int(np.count_nonzero(fractions > tolerance))
         value = float(np.mean(fractions <= tolerance)) if fractions.size else np.nan
-        threshold, threshold_type = _threshold(cfg, default=1.0)
         return MetricResult(
             description=(
                 f"Fraction of images whose breast tissue is not clipped "
@@ -356,8 +310,8 @@ class NoTissueClipping(StreamMetric):
             ),
             value=value,
             cluster=CLUSTER,
-            threshold=threshold,
-            threshold_type=threshold_type,
+            threshold=float(metric_config.get("threshold", 1.0)),
+            threshold_type="min",
         )
 
 
@@ -368,11 +322,11 @@ class EffectiveBitDepth(StreamMetric):
     ``ceil(log2(max - min + 1)) >= min_bits``. The description adds the mean bit depth
     and, if the metadata has a ``BitsStored`` column, its median.
 
-    metric_config: ``{"min_bits": 10, "threshold": 1.0, "threshold_type": "min"}``.
+    metric_config: ``{"min_bits": 10, "threshold": 1.0}``.
     """
 
     def aggregate(self, data_point, reference=None, metric_config=None):
-        image, metadata = _image_and_metadata(data_point)
+        image, metadata = np.asarray(data_point[0]), data_point[2]
         values = image[_valid_pixels(image, metadata)]
         if values.size == 0:
             return float("nan")
@@ -381,8 +335,8 @@ class EffectiveBitDepth(StreamMetric):
         return float(np.log2(span))
 
     def compute(self, data, metadata=None, reference=None, metric_config=None):
-        cfg = _config(metric_config)
-        min_bits = int(cfg.get("min_bits", 10))
+        metric_config = metric_config or {}
+        min_bits = int(metric_config.get("min_bits", 10))
         bits = _finite(data)
         # Compared on the span, not on log2, to avoid rounding errors near integers.
         passing = np.round(np.exp2(bits)) > 2.0 ** (min_bits - 1)
@@ -394,7 +348,6 @@ class EffectiveBitDepth(StreamMetric):
             stored = pd.to_numeric(metadata["BitsStored"], errors="coerce").dropna()
             if len(stored):
                 nominal = f"; median BitsStored {stored.median():g}"
-        threshold, threshold_type = _threshold(cfg, default=1.0)
         return MetricResult(
             description=(
                 f"Fraction of images using at least {min_bits} bits "
@@ -403,8 +356,8 @@ class EffectiveBitDepth(StreamMetric):
             ),
             value=value,
             cluster=CLUSTER,
-            threshold=threshold,
-            threshold_type=threshold_type,
+            threshold=float(metric_config.get("threshold", 1.0)),
+            threshold_type="min",
         )
 
 
@@ -413,15 +366,16 @@ class BreastEntropy(StreamMetric):
 
     Per image: breast pixels are scaled from their p0.5-p99.5 range to [0, 1] (values
     outside are clipped), binned into ``bins`` equal bins, and the entropy of the
-    histogram is returned. Descriptive: no threshold unless one is configured.
+    histogram is returned. Descriptive: no threshold, because the entropy depends on
+    the vendor's image processing and has no natural norm.
 
-    metric_config: ``{"bins": 256}``, optionally ``"threshold"``/``"threshold_type"``.
+    metric_config: ``{"bins": 256}``.
     """
 
     def aggregate(self, data_point, reference=None, metric_config=None):
-        bins = int(_config(metric_config).get("bins", 256))
-        image, metadata = _image_and_metadata(data_point)
-        tissue = image[breast_mask(image, metadata)].astype(np.float64)
+        bins = int((metric_config or {}).get("bins", 256))
+        image, metadata = np.asarray(data_point[0]), data_point[2]
+        tissue = image[_breast_mask(image, metadata)].astype(np.float64)
         if tissue.size == 0:
             return float("nan")
         low, high = np.percentile(tissue, [0.5, 99.5])
@@ -433,10 +387,8 @@ class BreastEntropy(StreamMetric):
         return float(-(p * np.log2(p)).sum())
 
     def compute(self, data, metadata=None, reference=None, metric_config=None):
-        cfg = _config(metric_config)
         entropies = _finite(data)
         value = float(entropies.mean()) if entropies.size else float("nan")
-        threshold, threshold_type = _threshold(cfg, default=None)
         return MetricResult(
             description=(
                 f"Mean entropy of the breast intensities over {entropies.size} images "
@@ -444,8 +396,7 @@ class BreastEntropy(StreamMetric):
             ),
             value=value,
             cluster=CLUSTER,
-            threshold=threshold,
-            threshold_type=threshold_type,
+            threshold=None,
         )
 
 
@@ -462,16 +413,16 @@ class FourViewCompleteness(TabularMetric):
 
     metric_config (defaults are DICOM keywords): ``{"exam_column":
     "StudyInstanceUID", "laterality_column": "ImageLaterality", "view_column":
-    "ViewPosition", "threshold": 1.0, "threshold_type": "min"}``.
+    "ViewPosition", "threshold": 1.0}``.
     """
 
     REQUIRED = frozenset({"L CC", "L MLO", "R CC", "R MLO"})
 
     def compute(self, data, reference=None, metric_config=None):
-        cfg = _config(metric_config)
-        exam_col = cfg.get("exam_column", "StudyInstanceUID")
-        side_col = cfg.get("laterality_column", "ImageLaterality")
-        view_col = cfg.get("view_column", "ViewPosition")
+        metric_config = metric_config or {}
+        exam_col = metric_config.get("exam_column", "StudyInstanceUID")
+        side_col = metric_config.get("laterality_column", "ImageLaterality")
+        view_col = metric_config.get("view_column", "ViewPosition")
         missing = [c for c in (exam_col, side_col, view_col) if c not in data.columns]
         if missing:
             raise ValueError(f"Missing metadata columns: {missing}")
@@ -489,7 +440,6 @@ class FourViewCompleteness(TabularMetric):
         complete = int((n_required == len(self.REQUIRED)).sum())
         value = complete / n_exams if n_exams else float("nan")
 
-        threshold, threshold_type = _threshold(cfg, default=1.0)
         return MetricResult(
             description=(
                 f"Fraction of examinations with L/R x CC/MLO views "
@@ -498,6 +448,6 @@ class FourViewCompleteness(TabularMetric):
             ),
             value=value,
             cluster=CLUSTER,
-            threshold=threshold,
-            threshold_type=threshold_type,
+            threshold=float(metric_config.get("threshold", 1.0)),
+            threshold_type="min",
         )

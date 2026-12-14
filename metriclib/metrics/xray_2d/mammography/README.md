@@ -11,16 +11,16 @@ All live in `measurement_process.py`.
 | `BreastEntropy` | stream | Shannon entropy of breast intensities | mean over images | none (descriptive) |
 
 With threshold 1.0 and type `min` the cluster score equals the reported fraction.
-Every metric accepts `"threshold"` and `"threshold_type"` in `metric_config`.
+All metrics are "higher is better", so the threshold type is always `min`; the threshold itself can be changed with `"threshold"` in `metric_config`.
 `BreastEntropy` has no natural norm, because it depends on the vendor's image processing.
 
 ## Usage
 
-The modules in `metriclib/metrics/<use case>/` are not imported by `metriclib` itself.
+The modules in `metriclib/metrics/<modality>/<use case>/` are not imported by `metriclib` itself.
 Import this module once so that its metrics are registered:
 
 ```python
-import metriclib.metrics.mammography.measurement_process  # noqa: F401
+import metriclib.metrics.xray_2d.mammography.measurement_process  # noqa: F401
 from metriclib.report import Report
 
 report = Report([dataset])
@@ -29,15 +29,15 @@ for name in ("NoTissueClipping", "EffectiveBitDepth", "BreastEntropy", "FourView
 metrics, _, scores = report.generate()
 ```
 
-`dataset[i]` must return `(x, y, metadata)`:
+`dataset[i]` must return `(x, y, metadata)`. Bringing the data into this form is the job of the dataset class; the metrics do not convert it:
 
-- `x` is one 2D mammogram: a numpy array, or a CPU torch tensor. Singleton axes are dropped. RGB images are rejected.
+- `x` is one single-channel 2D mammogram of shape `(rows, columns)`: a numpy array or a CPU torch tensor. A channel axis such as `(1, rows, columns)` must be removed in the dataset, and RGB images converted to one channel.
 - `x` must hold the **stored** pixel values, before Modality LUT, VOI LUT or any display transform. Clipping and bit depth are properties of the stored values, and a display transform hides them.
 - `metadata` is a dict. These keys are used when present:
-  - `PhotometricInterpretation`: with `"MONOCHROME1"`, low values are displayed bright.
-  - `PixelPaddingValue`: pixels with this value are not part of the image. `PixelPaddingRangeLimit` is not supported.
+  - `PhotometricInterpretation` (standard DICOM attribute, tag (0028,0004)): with `"MONOCHROME1"`, low values are displayed bright.
+  - `PixelPaddingValue` (standard DICOM attribute, tag (0028,0120)): pixels with this value are not part of the image. `PixelPaddingRangeLimit` is not supported.
   - `breast_mask`: a boolean array of the image's shape that replaces the built-in mask.
-  - Missing keys, NaN and `<NA>` count as absent.
+  - Use `None` for a missing value. NaN and `<NA>` from a pandas row also count as absent. Non-DICOM datasets (PNG, JPEG) can leave both DICOM keys out: the image is then treated as MONOCHROME2 without padding.
 - `FourViewCompleteness` reads the columns `StudyInstanceUID`, `ImageLaterality` and `ViewPosition` from the dataset metadata. Other column names can be set with `exam_column`, `laterality_column` and `view_column`.
 
 Each per-image value is a single float, so `Report` can cache it as a metadata column.
@@ -67,7 +67,7 @@ Breast pixels are scaled from their p0.5–p99.5 range, which makes the result i
 
 ## Breast mask
 
-`breast_mask(image, metadata)` is a heuristic for "For Presentation" images whose background is darker than the tissue.
+The internal function `_breast_mask(image, metadata)` is a heuristic for "For Presentation" images whose background is darker than the tissue.
 It is not meant for raw "For Processing" images.
 
 1. **Subsampling.** The image is subsampled to at most `max_side` (1024) pixels per side.
