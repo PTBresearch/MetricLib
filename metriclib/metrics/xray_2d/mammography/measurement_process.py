@@ -423,10 +423,12 @@ class BreastEntropy(StreamMetric):
 class FourViewCompleteness(TabularMetric):
     """Fraction of examinations with the four standard views L-CC, L-MLO, R-CC, R-MLO.
 
-    Laterality and view are compared after ``strip().upper()``; other views are
-    ignored. Rows without an exam id are ignored and counted in the description.
-    Datasets with one breast per examination by design score low; for tasks that need
-    only one breast, set a lower threshold.
+    Laterality and view come from two columns with the DICOM values ``L``/``R`` and
+    ``CC``/``MLO``, compared after ``strip().upper()``; other values (``LEFT``,
+    ``L-CC`` in one column) do not count, so the Dataset maps them first. Rows
+    without an exam id are ignored and counted in the description. Datasets with one
+    breast per examination by design score low; for tasks that need only one breast,
+    set a lower threshold.
 
     metric_config (defaults are DICOM keywords): ``{"exam_column":
     "StudyInstanceUID", "laterality_column": "ImageLaterality", "view_column":
