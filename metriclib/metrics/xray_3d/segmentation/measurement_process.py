@@ -179,6 +179,10 @@ class HausdorffDistance(StreamMetric):
             seg1_origin = img_seg1.GetOrigin()
             seg1_spacing = img_seg1.GetSpacing()
             seg1_direction = img_seg1.GetDirection()
+            
+        Optional :
+        - metric_config can have 'method_aggregate' parameter with values "mean" or "median" to aggregate results.
+        - metric_config can have 'percentile' parameter. Percentile may equal to "95" to obtain Hausdorff Distance 95.
         
         Raises :
             ValueError : if "datapoint[1]" is not a torch.tensor
